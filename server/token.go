@@ -488,6 +488,14 @@ func (s *IDPServer) serveTokenExchange(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	// The client may have been deleted since it was identified. Local and node
+	// clients aren't in funnelClients, so there is nothing to check for them.
+	if _, ok := s.funnelClients[exchangingClientID]; !ok &&
+		!strings.HasPrefix(exchangingClientID, "local:") && !strings.HasPrefix(exchangingClientID, "node:") {
+		s.mu.Unlock()
+		writeHTTPError(w, r, http.StatusUnauthorized, ecInvalidClient, "client was deleted", nil)
+		return
+	}
 	mak.Set(&s.accessToken, newAccessToken, newAR)
 	s.mu.Unlock()
 
@@ -621,6 +629,14 @@ func (s *IDPServer) issueTokens(w http.ResponseWriter, r *http.Request, ar *Auth
 	rt := rands.HexString(32)
 
 	s.mu.Lock()
+	// The client may have been deleted since the request was authenticated.
+	// Check while holding the lock, so the tokens are either not stored or
+	// are deleted along with the client.
+	if _, ok := s.funnelClients[ar.ClientID]; !ok {
+		s.mu.Unlock()
+		writeHTTPError(w, r, http.StatusBadRequest, ecInvalidGrant, "client was deleted", nil)
+		return
+	}
 	ar.IssuedAt = iat
 	ar.ValidTill = exp
 	ar.NotValidBefore = nbf

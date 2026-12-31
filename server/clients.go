@@ -251,7 +251,21 @@ func (s *IDPServer) serveDeleteClient(w http.ResponseWriter, r *http.Request, cl
 
 	delete(s.funnelClients, clientID)
 
-	// Clean up any tokens associated with this client
+	s.deleteClientTokensLocked(clientID)
+
+	if err := s.storeFunnelClientsLocked(); err != nil {
+		writeHTTPError(w, r, http.StatusInternalServerError, ecServerError, "failed to store clients", err)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// deleteClientTokensLocked deletes all authorization codes, access tokens and
+// refresh tokens issued to a client, as RFC 7592 section 2.3 recommends when a
+// client is deleted.
+// Caller must hold s.mu lock
+func (s *IDPServer) deleteClientTokensLocked(clientID string) {
 	for code, ar := range s.code {
 		if ar.ClientID == clientID {
 			delete(s.code, code)
@@ -267,13 +281,6 @@ func (s *IDPServer) serveDeleteClient(w http.ResponseWriter, r *http.Request, cl
 			delete(s.refreshToken, token)
 		}
 	}
-
-	if err := s.storeFunnelClientsLocked(); err != nil {
-		writeHTTPError(w, r, http.StatusInternalServerError, ecServerError, "failed to store clients", err)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // serveDynamicClientRegistration handles OAuth 2.0 Dynamic Client Registration (RFC 7591)
