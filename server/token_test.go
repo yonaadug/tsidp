@@ -11,14 +11,17 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+	"tailscale.com/util/mak"
 )
 
 // TestResourceIndicators tests RFC 8707 resource indicators support
@@ -1370,6 +1373,9 @@ func TestServeToken(t *testing.T) {
 						},
 					},
 				},
+				funnelClients: map[string]*FunnelClient{
+					"test-client": {ID: "test-client", Secret: "test-secret"},
+				},
 			}
 			// Inject a working signer
 			s.lazySigner.Set(oidcTestingSigner(t))
@@ -1686,5 +1692,232 @@ func TestTokenCORSHeaders(t *testing.T) {
 
 	if ah != "*" {
 		t.Errorf("expected AccessControl-Allow-Headers to be '*', got %s", ah)
+	}
+}
+
+// hookSigner is a jose.Signer that calls onSign before signing.
+type hookSigner struct {
+	jose.Signer
+	onSign func()
+}
+
+func (h hookSigner) Sign(payload []byte) (*jose.JSONWebSignature, error) {
+	h.onSign()
+	return h.Signer.Sign(payload)
+}
+
+// hookRoundTripper is an http.RoundTripper that calls onRequest before each
+// request.
+type hookRoundTripper struct {
+	http.RoundTripper
+	onRequest func()
+}
+
+func (h hookRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	h.onRequest()
+	return h.RoundTripper.RoundTrip(req)
+}
+
+// deleteTestClient deletes test-client through the admin UI.
+func deleteTestClient(t *testing.T, s *IDPServer) {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/edit/test-client", strings.NewReader("action=delete"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	if rr.Code != http.StatusSeeOther {
+		t.Errorf("delete: expected status %d, got %d: %s", http.StatusSeeOther, rr.Code, rr.Body.String())
+	}
+}
+
+// TestDeleteClientDuringIssuance tests that codes and tokens are not issued to
+// a client that is deleted while the request for them is in progress.
+func TestDeleteClientDuringIssuance(t *testing.T) {
+	tests := []struct {
+		name            string
+		grantType       string // grant type sent to /token; empty sends the request to /authorize
+		deleteClient    bool
+		expectStatus    int
+		expectErrorCode string
+		expectStored    int // number of codes and tokens stored afterwards
+	}{
+		{
+			name:         "authorize",
+			expectStatus: http.StatusFound,
+			expectStored: 1,
+		},
+		{
+			name:            "authorize with client deleted",
+			deleteClient:    true,
+			expectStatus:    http.StatusBadRequest,
+			expectErrorCode: ecInvalidClient,
+		},
+		{
+			name:         "authorization code",
+			grantType:    "authorization_code",
+			expectStatus: http.StatusOK,
+			expectStored: 2,
+		},
+		{
+			name:            "authorization code with client deleted",
+			grantType:       "authorization_code",
+			deleteClient:    true,
+			expectStatus:    http.StatusBadRequest,
+			expectErrorCode: ecInvalidGrant,
+		},
+		{
+			name:         "refresh token",
+			grantType:    "refresh_token",
+			expectStatus: http.StatusOK,
+			expectStored: 2,
+		},
+		{
+			name:            "refresh token with client deleted",
+			grantType:       "refresh_token",
+			deleteClient:    true,
+			expectStatus:    http.StatusBadRequest,
+			expectErrorCode: ecInvalidGrant,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			remoteUser := &apitype.WhoIsResponse{
+				Node:        &tailcfg.Node{ID: 1, Name: "node1.example.ts.net", User: tailcfg.UserID(1)},
+				UserProfile: &tailcfg.UserProfile{LoginName: "user@example.com"},
+			}
+			client := &FunnelClient{
+				ID:           "test-client",
+				Secret:       "test-secret",
+				RedirectURIs: []string{"https://rp.example.com/callback"},
+			}
+			s := &IDPServer{
+				serverURL:         "https://idp.test.ts.net",
+				stateDir:          t.TempDir(),
+				bypassAppCapCheck: true,
+				funnelClients:     map[string]*FunnelClient{client.ID: client},
+			}
+
+			// Both hooks run after the request's client has been looked up
+			// and before the code or tokens are stored.
+			hookCalls := 0
+			hook := func() {
+				hookCalls++
+				if tt.deleteClient {
+					deleteTestClient(t, s)
+				}
+			}
+			s.lc = &local.Client{Transport: hookRoundTripper{&whoisRoundTripper{response: remoteUser}, hook}}
+			s.lazySigner.Set(hookSigner{oidcTestingSigner(t), hook})
+
+			var req *http.Request
+			if tt.grantType == "" {
+				req = httptest.NewRequest("GET", "/authorize?"+url.Values{
+					"client_id":    {client.ID},
+					"redirect_uri": {"https://rp.example.com/callback"},
+				}.Encode(), nil)
+			} else {
+				ar := &AuthRequest{
+					ClientID:    client.ID,
+					FunnelRP:    client,
+					RedirectURI: "https://rp.example.com/callback",
+					RemoteUser:  remoteUser,
+					ValidTill:   time.Now().Add(time.Minute),
+				}
+				form := url.Values{
+					"grant_type":    {tt.grantType},
+					"redirect_uri":  {"https://rp.example.com/callback"},
+					"client_id":     {client.ID},
+					"client_secret": {client.Secret},
+				}
+				if tt.grantType == "authorization_code" {
+					mak.Set(&s.code, "test-code", ar)
+					form.Set("code", "test-code")
+				} else {
+					mak.Set(&s.refreshToken, "test-refresh-token", ar)
+					form.Set("refresh_token", "test-refresh-token")
+				}
+				req = httptest.NewRequest("POST", "/token", strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			}
+			req.Header.Set("Accept", "application/json")
+			rr := httptest.NewRecorder()
+			s.ServeHTTP(rr, req)
+
+			if hookCalls != 1 {
+				t.Fatalf("expected hook to be called once, got %d", hookCalls)
+			}
+			if rr.Code != tt.expectStatus {
+				t.Errorf("expected status %d, got %d: %s", tt.expectStatus, rr.Code, rr.Body.String())
+			}
+			if tt.expectErrorCode != "" {
+				var errResp httpErrorResponse
+				if err := json.Unmarshal(rr.Body.Bytes(), &errResp); err != nil {
+					t.Errorf("expected JSON error response, got: %s", rr.Body.String())
+				}
+				if errResp.Error != tt.expectErrorCode {
+					t.Errorf("expected error code %q, got %q", tt.expectErrorCode, errResp.Error)
+				}
+			}
+			if stored := len(s.code) + len(s.accessToken) + len(s.refreshToken); stored != tt.expectStored {
+				t.Errorf("expected %d stored codes and tokens, got %d", tt.expectStored, stored)
+			}
+		})
+	}
+}
+
+// TestDeleteClientDuringTokenExchange is like TestDeleteClientDuringIssuance
+// for token exchange. That has no signer or WhoIs call to hook into, so race
+// the two requests instead, with the deletion starting a bit later each time.
+func TestDeleteClientDuringTokenExchange(t *testing.T) {
+	// Many rules, so that checking them takes long enough to delete the
+	// client in the meantime.
+	rules := make([]capRule, 2000)
+	rules[0] = capRule{Users: []string{"*"}, Resources: []string{"*"}}
+	remoteUser := &apitype.WhoIsResponse{
+		Node:        &tailcfg.Node{ID: 1, User: tailcfg.UserID(1)},
+		UserProfile: &tailcfg.UserProfile{LoginName: "user@example.com"},
+		CapMap:      tailcfg.PeerCapMap{"tailscale.com/cap/tsidp": marshalCapRules(rules)},
+	}
+
+	for i := range 50 {
+		s := &IDPServer{
+			stateDir:          t.TempDir(),
+			enableSTS:         true,
+			bypassAppCapCheck: true,
+			funnelClients: map[string]*FunnelClient{
+				"test-client": {ID: "test-client", Secret: "test-secret"},
+			},
+			accessToken: map[string]*AuthRequest{
+				// Issued to another client, so it outlives test-client.
+				"subject-token": {
+					ClientID:   "other-client",
+					RemoteUser: remoteUser,
+					ValidTill:  time.Now().Add(time.Minute),
+				},
+			},
+		}
+
+		req := httptest.NewRequest("POST", "/token", strings.NewReader(url.Values{
+			"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+			"subject_token":      {"subject-token"},
+			"subject_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
+			"audience":           {"https://api.example.com"},
+			"client_id":          {"test-client"},
+			"client_secret":      {"test-secret"},
+		}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		var wg sync.WaitGroup
+		wg.Go(func() { s.ServeHTTP(httptest.NewRecorder(), req) })
+		time.Sleep(time.Duration(i) * 20 * time.Microsecond)
+		deleteTestClient(t, s)
+		wg.Wait()
+
+		for _, ar := range s.accessToken {
+			if ar.ClientID == "test-client" {
+				t.Fatalf("iteration %d: access token issued to deleted client", i)
+			}
+		}
 	}
 }

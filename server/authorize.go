@@ -158,6 +158,12 @@ func (s *IDPServer) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	// The client may have been deleted since it was looked up.
+	if _, ok := s.funnelClients[clientID]; !ok {
+		s.mu.Unlock()
+		writeHTTPError(w, r, http.StatusBadRequest, ecInvalidClient, "client was deleted", nil)
+		return
+	}
 	mak.Set(&s.code, code, ar)
 	s.mu.Unlock()
 
